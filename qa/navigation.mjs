@@ -18,7 +18,11 @@ try {
  await context.addInitScript(()=>{window.__layoutShift=0;new PerformanceObserver(list=>{for(const entry of list.getEntries())if(!entry.hadRecentInput)window.__layoutShift+=entry.value}).observe({type:"layout-shift",buffered:true})});
  const page=await context.newPage();
  page.on("pageerror",e=>errors.add(String(e)));
- page.on("console",m=>{if(m.type()==="error")errors.add(m.text())});
+ page.on("console",m=>{
+   const simulatedDeliveryError=m.location().url===new URL("/api/enquiries",base).href &&
+     m.text()==="Failed to load resource: the server responded with a status of 502 (Bad Gateway)";
+   if(m.type()==="error" && !simulatedDeliveryError)errors.add(m.text());
+ });
  for(const width of [1440,1024,768,430,390,375,320]){
    await page.setViewportSize({width,height:900});
    for(const route of routes){
@@ -96,16 +100,19 @@ try {
  let submissions=0;
  let shouldFail=true;
  let lastSubmission;
- await page.route("**/api/enquiries",route=>{
+ let deliveryReady=Promise.resolve();
+ await page.route("**/api/enquiries",async route=>{
    submissions++;
    lastSubmission=route.request().postDataJSON();
+   await deliveryReady;
    return route.fulfill(shouldFail
      ? {status:502,json:{error:"Delivery could not be confirmed."}}
      : {status:200,json:{ok:true,receipt:"4db88246-4474-4b2a-a0d6-367e2774d3c0"}});
  });
- for(const [route,kind] of [["/register","register"],["/contact","contact"],["/request-staff","staff"],["/recommend-a-friend","referral"]]){
+ for(const [route,kind,label] of [["/register","register","Submit Registration"],["/contact","contact","Send Enquiry"],["/request-staff","staff","Submit Request"],["/recommend-a-friend","referral","Submit Referral"]]){
    await page.goto(base+route);const form=page.locator("form");
-   const send=form.getByRole("button",{name:"Send enquiry"});
+   const send=form.getByRole("button",{name:label,exact:true});
+   assert.equal(await form.locator('a[href^="mailto:"]').count(),0);
    const before=submissions;
    await send.click();
    assert.ok(await form.locator(":invalid").count()>0);
@@ -121,8 +128,16 @@ try {
    await send.click();
    await form.getByRole("alert").getByText("Delivery could not be confirmed.").waitFor();
    assert.equal(await form.locator('textarea[name="Message"]').inputValue(),"Local test only");
+   assert.equal(await form.locator('a[href^="mailto:"]').count(),0);
    shouldFail=false;
+   let releaseDelivery;
+   deliveryReady=new Promise(resolve=>{releaseDelivery=resolve});
    await send.click();
+   const pendingButton=form.getByRole("button",{name:"Sending…"});
+   await pendingButton.waitFor();
+   assert.ok(await pendingButton.isDisabled());
+   assert.equal(await form.getByRole("heading",{name:"Enquiry submitted"}).count(),0);
+   releaseDelivery();
    await form.getByRole("heading",{name:"Enquiry submitted"}).waitFor();
    assert.equal(submissions,before+2);
    assert.equal(lastSubmission.kind,kind);
@@ -130,6 +145,8 @@ try {
    assert.equal(lastSubmission.fields.consent,"on");
    assert.ok(await send.isDisabled());
    assert.equal(await form.locator('textarea[name="Message"]').inputValue(),"");
+   assert.equal(await form.getByRole("checkbox").isChecked(),false);
+   assert.equal(new URL(page.url()).pathname,route);
  }
  await page.unroute("**/api/enquiries");
  await page.setViewportSize({width:1440,height:900});await page.goto(base);
